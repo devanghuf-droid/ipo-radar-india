@@ -94,31 +94,74 @@ def parse_sub(rows):
 
 gmp=parse_gmp(gmp_rows)
 subs=parse_sub(sub_rows)
-tabs=st.tabs(["📡 All IPOs","💹 GMP Radar","📊 Subscription","🩺 Data Health"])
+
+# Keep only currently open IPOs and near-term upcoming issues.
+# InvestorGain status codes: O=open, U=upcoming, C=closed.
+TODAY = pd.Timestamp.now().normalize()
+UPCOMING_DAYS = 45
+
+def as_date(value):
+    if value is None or str(value).strip() == "":
+        return pd.NaT
+    return pd.to_datetime(value, errors="coerce", dayfirst=True)
+
+if not gmp.empty:
+    gmp["_open_date"] = gmp["Open"].apply(as_date)
+    gmp["_close_date"] = gmp["Close"].apply(as_date)
+    gmp["_listing_date"] = gmp["Listing"].apply(as_date)
+    gmp["_status_code"] = gmp["Status"].astype(str).str.strip().str.upper()
+    date_open = gmp["_open_date"]
+    date_close = gmp["_close_date"]
+    is_open_by_date = date_open.notna() & (date_open <= TODAY) & (date_close.isna() | (date_close >= TODAY))
+    is_upcoming_by_date = date_open.notna() & (date_open > TODAY) & (date_open <= TODAY + pd.Timedelta(days=UPCOMING_DAYS))
+    is_open = gmp["_status_code"].eq("O") | is_open_by_date
+    is_upcoming = gmp["_status_code"].eq("U") | is_upcoming_by_date
+    # Never show closed/listed history; retain only open or near-term upcoming.
+    gmp = gmp[(is_open | is_upcoming) & ~gmp["_status_code"].eq("C")].copy()
+    gmp["IPO Stage"] = is_open.loc[gmp.index].map({True:"Open"}).fillna("Upcoming")
+    gmp["Board"] = gmp["Category"].astype(str).str.upper().apply(
+        lambda x: "SME" if "SME" in x else "Mainboard"
+    )
+    gmp.drop(columns=["_open_date","_close_date","_listing_date","_status_code"], inplace=True, errors="ignore")
+
+if not subs.empty and not gmp.empty:
+    subs = subs[subs["IPO"].isin(gmp["IPO"])].copy()
+elif not gmp.empty:
+    subs = pd.DataFrame(columns=["IPO","Total (x)","QIB (x)","SHNI (x)","BHNI (x)","NII (x)","Retail (x)","IPO Price","Closing Date"])
+
+c1.metric("Open IPOs", int((gmp["IPO Stage"]=="Open").sum()) if not gmp.empty else 0)
+c2.metric("Upcoming (45 days)", int((gmp["IPO Stage"]=="Upcoming").sum()) if not gmp.empty else 0)
+c3.metric("GMP quoted", int(gmp["GMP (₹)"].notna().sum()) if not gmp.empty else 0)
+
+tabs=st.tabs(["📡 Current Mainboard","🏢 Current SME","🗓️ Upcoming","💹 GMP Radar","📊 Subscription","🩺 Data Health"])
 with tabs[0]:
-    if gmp.empty and subs.empty:
-        st.warning("No rows returned by the data provider. See Data Health for the exact error.")
-    else:
-        frames=[]
-        if not gmp.empty: frames.append(gmp)
-        if not subs.empty: frames.append(subs)
-        merged=frames[0]
-        for frame in frames[1:]:
-            merged=merged.merge(frame,on="IPO",how="outer",suffixes=("","_subscription"))
-        st.dataframe(merged,use_container_width=True,hide_index=True)
+    view = gmp[(gmp["IPO Stage"]=="Open") & (gmp["Board"]=="Mainboard")] if not gmp.empty else gmp
+    st.subheader("Currently open Mainboard IPOs")
+    if view.empty: st.info("No Mainboard IPO is currently open.")
+    else: st.dataframe(view.drop(columns=["Board","IPO Stage"],errors="ignore"),use_container_width=True,hide_index=True)
 with tabs[1]:
-    st.subheader("Live Grey Market Premium")
-    if gmp.empty: st.warning("No GMP rows returned. This is not the same as GMP = ₹0.")
+    view = gmp[(gmp["IPO Stage"]=="Open") & (gmp["Board"]=="SME")] if not gmp.empty else gmp
+    st.subheader("Currently open SME IPOs")
+    if view.empty: st.info("No SME IPO is currently open.")
+    else: st.dataframe(view.drop(columns=["Board","IPO Stage"],errors="ignore"),use_container_width=True,hide_index=True)
+with tabs[2]:
+    view = gmp[gmp["IPO Stage"]=="Upcoming"] if not gmp.empty else gmp
+    st.subheader(f"Upcoming IPOs — next {UPCOMING_DAYS} days")
+    if view.empty: st.info("No upcoming IPO found in the next 45 days.")
+    else: st.dataframe(view,use_container_width=True,hide_index=True)
+with tabs[3]:
+    st.subheader("GMP for current and near-term IPOs only")
+    if gmp.empty: st.warning("No current/upcoming GMP rows returned. This is not the same as GMP = ₹0.")
     else: st.dataframe(gmp,use_container_width=True,hide_index=True)
     st.markdown(f"[Open InvestorGain GMP source]({GMP_REF})")
-with tabs[2]:
-    if subs.empty: st.warning("No subscription rows returned.")
+with tabs[4]:
+    if subs.empty: st.info("No matching current IPO subscription rows.")
     else: st.dataframe(subs,use_container_width=True,hide_index=True)
     st.markdown(f"[Open InvestorGain subscription source]({SUB_REF})")
-with tabs[3]:
+with tabs[5]:
     for label in ["GMP","SUBSCRIPTION"]:
         err=data[label+"_ERROR"]
         if err: st.error(f"{label}: FAILED — {err}")
         else: st.success(f"{label}: API OK — {data[label+'_COUNT']} raw rows received")
-    st.info("The app now calls the JSON feed used by InvestorGain's own frontend, rather than trying to read JavaScript-rendered HTML tables.")
+    st.info(f"Filtered to open IPOs and upcoming IPOs opening within {UPCOMING_DAYS} days. Closed/listed historical IPOs are excluded.")
 st.caption("IPO RADAR INDIA • GMP is unofficial, unregulated and not an exchange-confirmed price.")
