@@ -1,11 +1,14 @@
 import re
 import time
 from datetime import datetime
+from urllib.parse import urljoin
+
 import pandas as pd
 import requests
 import streamlit as st
 
 st.set_page_config(page_title="IPO RADAR INDIA", page_icon="📡", layout="wide")
+
 st.markdown("""
 <style>
 .stApp{background:radial-gradient(circle at 90% 0%,#102343 0,#0B1020 45%);color:#F4F7FB}
@@ -16,122 +19,263 @@ st.markdown("""
 .metric{background:#151E32;border:1px solid #2B3850;border-radius:15px;padding:16px}
 .metric .v{font-size:1.55rem;font-weight:800;color:#20C997}
 .metric .l{color:#A7B0C3;font-size:.88rem}
-</style>""",unsafe_allow_html=True)
+</style>
+""", unsafe_allow_html=True)
 
-HEADERS={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36","Accept-Language":"en-US,en;q=0.9"}
-SOURCES={"IPOWatch GMP":"https://ipowatch.in/ipo-grey-market-premium-gmp/","InvestorGain IPO":"https://www.investorgain.com/ipo/","Chittorgarh IPO":"https://www.chittorgarh.com/ipo/ipo_dashboard.asp"}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+SOURCES = {
+    "IPOWatch GMP": "https://ipowatch.cc/gmp",
+    "InvestorGain GMP": "https://www.investorgain.com/report/ipo-gmp-live/331/",
+    "InvestorGain Subscription": "https://www.investorgain.com/report/ipo-subscription-live/333/",
+}
 
-def norm(s): return re.sub(r"[^a-z0-9]+"," ",str(s).lower()).strip()
-def number(v):
-    if pd.isna(v): return None
-    s=str(v).replace(",","").replace("₹","").replace("%","").strip()
-    if s.lower() in {"","-","--","na","n/a","not available","updating"}: return None
-    m=re.search(r"-?\d+(?:\.\d+)?",s)
-    return float(m.group()) if m else None
+def norm(value):
+    return re.sub(r"[^a-z0-9]+", " ", str(value).lower()).strip()
+
+def find_col(columns, patterns):
+    normalized = [(c, norm(c)) for c in columns]
+    for pattern in patterns:
+        for col, name in normalized:
+            if pattern in name:
+                return col
+    return None
+
+def clean_number(value):
+    if pd.isna(value):
+        return None
+    text = str(value).strip().replace(",", "").replace("₹", "").replace("%", "")
+    if text.lower() in {"", "-", "--", "na", "n/a", "not available", "updating", "none"}:
+        return None
+    match = re.search(r"-?\d+(?:\.\d+)?", text)
+    return float(match.group()) if match else None
+
 def fetch_tables(url):
     try:
-        r=requests.get(url,headers=HEADERS,timeout=20); r.raise_for_status()
-        return pd.read_html(r.text),None
-    except Exception as e: return [],f"{type(e).__name__}: {e}"
-def match_col(cols,terms):
-    for c in cols:
-        if any(t in norm(c) for t in terms): return c
-    return None
-def scrape_gmp():
-    tables,err=fetch_tables(SOURCES["IPOWatch GMP"])
-    if err: return pd.DataFrame(),err
-    rows=[]
-    for df in tables:
-        df.columns=[str(c) for c in df.columns]
-        name=match_col(df.columns,["ipo","company","name"]); gmp=match_col(df.columns,["gmp","grey market"])
-        if not name or not gmp: continue
-        price=match_col(df.columns,["price","issue price"]); updated=match_col(df.columns,["updated","last update","date"])
-        for _,r in df.iterrows():
-            n=str(r.get(name,"")).strip()
-            if not n or n.lower()=="nan": continue
-            rows.append({"IPO":n,"GMP (₹)":number(r.get(gmp)),"Issue Price":str(r.get(price,"")) if price else "",
-                         "Source Updated":str(r.get(updated,"")) if updated else "Not supplied",
-                         "GMP Source":"IPOWatch","Source URL":SOURCES["IPOWatch GMP"]})
-    if not rows: return pd.DataFrame(),"IPOWatch loaded, but its GMP table format was not recognized."
-    return pd.DataFrame(rows).drop_duplicates("IPO"),None
-def scrape_subscription(label,url):
-    tables,err=fetch_tables(url)
-    if err: return pd.DataFrame(),err
-    rows=[]
-    for df in tables:
-        df.columns=[str(c) for c in df.columns]
-        name=match_col(df.columns,["ipo name","company","ipo"])
-        if not name: continue
-        fields={"QIB":["qib"],"NII":["nii","hni"],"Retail":["retail"],"Total Subscription":["total","subscription"],
-                "Price Band":["price band","issue price","price"],"Close Date":["close","closing"],"Listing Date":["listing date"]}
-        cols={k:match_col(df.columns,v) for k,v in fields.items()}
-        for _,r in df.iterrows():
-            n=str(r.get(name,"")).strip()
-            if not n or n.lower()=="nan": continue
-            row={"IPO":n,"IPO Data Source":label,"Source URL":url}
-            row.update({k:str(r.get(c,"")) if c else "" for k,c in cols.items()})
-            rows.append(row)
-    if not rows: return pd.DataFrame(),f"{label} loaded, but its table format was not recognized."
-    return pd.DataFrame(rows).drop_duplicates("IPO"),None
-@st.cache_data(ttl=600,show_spinner=False)
-def load_data(bucket):
-    g,ge=scrape_gmp()
-    a,ae=scrape_subscription("InvestorGain",SOURCES["InvestorGain IPO"])
-    b,be=scrape_subscription("Chittorgarh",SOURCES["Chittorgarh IPO"])
-    return g,ge,a,ae,b,be,datetime.now().astimezone().strftime("%d %b %Y, %I:%M:%S %p %Z")
+        response = requests.get(url, headers=HEADERS, timeout=25)
+        response.raise_for_status()
+        tables = pd.read_html(response.text)
+        return tables, None, response.status_code
+    except Exception as exc:
+        return [], f"{type(exc).__name__}: {exc}", None
 
-st.markdown("""<div class="hero"><h1>IPO RADAR INDIA</h1>
-<div class="sub">Live IPOs • Subscription • Private GMP view • Auto-refresh every 10 min</div>
-<div style="margin-top:14px;color:#20C997;font-weight:700">LIVE MONITOR　 •　 MAINBOARD + SME　 •　 GMP TRACKER</div></div>""",unsafe_allow_html=True)
+def scrape_ipowatch_gmp():
+    tables, error, status = fetch_tables(SOURCES["IPOWatch GMP"])
+    if error:
+        return pd.DataFrame(), error, status
+    records = []
+    for table in tables:
+        table.columns = [str(c) for c in table.columns]
+        name_col = find_col(table.columns, ["ipo"])
+        gmp_col = find_col(table.columns, ["gmp", "grey market"])
+        if name_col is None or gmp_col is None:
+            continue
+        type_col = find_col(table.columns, ["type", "board"])
+        status_col = find_col(table.columns, ["status"])
+        band_col = find_col(table.columns, ["band", "price"])
+        gain_col = find_col(table.columns, ["gain"])
+        listing_col = find_col(table.columns, ["est listing", "listing"])
+        for _, row in table.iterrows():
+            name = str(row.get(name_col, "")).strip()
+            if not name or name.lower() == "nan" or name.lower() == "ipo":
+                continue
+            records.append({
+                "IPO": name,
+                "IPO Type": str(row.get(type_col, "")) if type_col else "",
+                "IPO Status": str(row.get(status_col, "")) if status_col else "",
+                "GMP IPOWatch (₹)": clean_number(row.get(gmp_col)),
+                "GMP Gain %": clean_number(row.get(gain_col)) if gain_col else None,
+                "Price Band": str(row.get(band_col, "")) if band_col else "",
+                "Est. Listing": str(row.get(listing_col, "")) if listing_col else "",
+                "GMP Source 1": "IPOWatch",
+                "GMP Link 1": SOURCES["IPOWatch GMP"],
+            })
+    if not records:
+        return pd.DataFrame(), "IPOWatch page opened, but no matching GMP table was found.", status
+    return pd.DataFrame(records).drop_duplicates("IPO"), None, status
+
+def scrape_investorgain_gmp():
+    tables, error, status = fetch_tables(SOURCES["InvestorGain GMP"])
+    if error:
+        return pd.DataFrame(), error, status
+    records = []
+    for table in tables:
+        table.columns = [str(c) for c in table.columns]
+        name_col = find_col(table.columns, ["name", "ipo"])
+        gmp_col = find_col(table.columns, ["gmp"])
+        if name_col is None or gmp_col is None:
+            continue
+        price_col = find_col(table.columns, ["price"])
+        updated_col = find_col(table.columns, ["updated"])
+        close_col = find_col(table.columns, ["close"])
+        for _, row in table.iterrows():
+            name = str(row.get(name_col, "")).strip()
+            if not name or name.lower() == "nan":
+                continue
+            records.append({
+                "IPO": name,
+                "GMP InvestorGain (₹)": clean_number(row.get(gmp_col)),
+                "Issue Price InvestorGain": str(row.get(price_col, "")) if price_col else "",
+                "GMP Updated InvestorGain": str(row.get(updated_col, "")) if updated_col else "",
+                "Close Date InvestorGain": str(row.get(close_col, "")) if close_col else "",
+                "GMP Source 2": "InvestorGain",
+                "GMP Link 2": SOURCES["InvestorGain GMP"],
+            })
+    if not records:
+        return pd.DataFrame(), "InvestorGain GMP page opened, but no matching GMP table was found.", status
+    return pd.DataFrame(records).drop_duplicates("IPO"), None, status
+
+def scrape_subscription():
+    tables, error, status = fetch_tables(SOURCES["InvestorGain Subscription"])
+    if error:
+        return pd.DataFrame(), error, status
+    records = []
+    for table in tables:
+        table.columns = [str(c) for c in table.columns]
+        name_col = find_col(table.columns, ["name", "ipo"])
+        total_col = find_col(table.columns, ["total"])
+        qib_col = find_col(table.columns, ["qib"])
+        nii_col = find_col(table.columns, ["nii"])
+        retail_col = find_col(table.columns, ["rii", "retail"])
+        shni_col = find_col(table.columns, ["shni"])
+        bhni_col = find_col(table.columns, ["bhni"])
+        price_col = find_col(table.columns, ["ipo price", "price"])
+        close_col = find_col(table.columns, ["closing date", "close date"])
+        if name_col is None or total_col is None:
+            continue
+        for _, row in table.iterrows():
+            name = str(row.get(name_col, "")).strip()
+            if not name or name.lower() == "nan":
+                continue
+            records.append({
+                "IPO": name,
+                "Total Subscription (x)": clean_number(row.get(total_col)),
+                "QIB (x)": clean_number(row.get(qib_col)) if qib_col else None,
+                "NII (x)": clean_number(row.get(nii_col)) if nii_col else None,
+                "SHNI (x)": clean_number(row.get(shni_col)) if shni_col else None,
+                "BHNI (x)": clean_number(row.get(bhni_col)) if bhni_col else None,
+                "Retail / RII (x)": clean_number(row.get(retail_col)) if retail_col else None,
+                "Issue Price": str(row.get(price_col, "")) if price_col else "",
+                "Closing Date": str(row.get(close_col, "")) if close_col else "",
+                "Subscription Source": "InvestorGain",
+                "Subscription Link": SOURCES["InvestorGain Subscription"],
+            })
+    if not records:
+        return pd.DataFrame(), "InvestorGain subscription page opened, but no matching table was found.", status
+    return pd.DataFrame(records).drop_duplicates("IPO"), None, status
+
+def normalize_key(value):
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_data(refresh_bucket):
+    g1, e1, s1 = scrape_ipowatch_gmp()
+    g2, e2, s2 = scrape_investorgain_gmp()
+    sub, es, ss = scrape_subscription()
+    fetched = datetime.now().astimezone().strftime("%d %b %Y, %I:%M:%S %p %Z")
+    return g1, e1, s1, g2, e2, s2, sub, es, ss, fetched
+
+st.markdown("""
+<div class="hero">
+<h1>IPO RADAR INDIA</h1>
+<div class="sub">Live IPOs • Subscription • Multi-source GMP • Auto-refresh every 5 min</div>
+<div style="margin-top:14px;color:#20C997;font-weight:700">LIVE MONITOR　 •　 MAINBOARD + SME　 •　 GMP TRACKER</div>
+</div>
+""", unsafe_allow_html=True)
+
 with st.sidebar:
     st.header("⚙️ Radar Settings")
-    auto=st.toggle("Auto-refresh every 10 minutes",value=True)
-    st.caption("Public sources may delay data or restrict automated requests.")
-    if st.button("🔄 Refresh now",use_container_width=True):
-        st.cache_data.clear(); st.rerun()
+    auto_refresh = st.toggle("Auto-refresh every 5 minutes", value=True)
+    if st.button("🔄 Refresh now", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
     st.divider()
-    st.write("GMP source priority: IPOWatch")
-    st.caption("GMP is unofficial grey-market information, not an exchange-confirmed price.")
-if auto: st.markdown('<meta http-equiv="refresh" content="600">',unsafe_allow_html=True)
-with st.spinner("Fetching IPO and GMP information…"):
-    gmp,gerr,ig,ierr,ch,cerr,fetched=load_data(int(time.time()//600))
-subs=pd.concat([ig,ch],ignore_index=True) if not ig.empty or not ch.empty else pd.DataFrame()
-if not subs.empty: subs=subs.drop_duplicates("IPO",keep="first")
-merged=subs.copy()
-if not gmp.empty:
-    if not merged.empty:
-        key=lambda s:re.sub(r"[^a-z0-9]","",str(s).lower())
-        gm=gmp.copy(); gm["_key"]=gm.IPO.map(key); merged["_key"]=merged.IPO.map(key)
-        merged=merged.merge(gm.drop(columns=["IPO"]),on="_key",how="outer",suffixes=("","_gmp")).drop(columns=["_key"],errors="ignore")
-    else: merged=gmp.copy()
-metrics=st.columns(4)
-for c,v,l in zip(metrics,[len(merged),int(gmp["GMP (₹)"].notna().sum()) if not gmp.empty else 0,len(ig),len(ch)],
-                 ["IPO records found","GMP values found","InvestorGain rows","Chittorgarh rows"]):
-    c.markdown(f'<div class="metric"><div class="v">{v}</div><div class="l">{l}</div></div>',unsafe_allow_html=True)
-st.caption(f"Last fetch attempt: {fetched} · Refresh interval: 10 minutes")
-t1,t2,t3,t4=st.tabs(["📡 All IPOs","💹 GMP Radar","📊 Subscription","ℹ️ Data Health"])
-with t1:
-    if merged.empty: st.warning("IPO tables could not be parsed. Check Data Health.")
+    st.caption("GMP is unofficial grey-market information. We show source and fetch time; a missing quote is not treated as zero.")
+
+if auto_refresh:
+    st.markdown('<meta http-equiv="refresh" content="300">', unsafe_allow_html=True)
+
+with st.spinner("Fetching IPO and GMP data from live sources…"):
+    g1, e1, s1, g2, e2, s2, subscription, es, ss, fetched = load_data(int(time.time() // 300))
+
+# Merge source records by normalized IPO name, retaining unmatched source rows.
+all_gmp = pd.DataFrame()
+for frame in [g1, g2]:
+    if not frame.empty:
+        frame = frame.copy()
+        frame["_key"] = frame["IPO"].map(normalize_key)
+        all_gmp = frame if all_gmp.empty else pd.merge(all_gmp, frame, on="_key", how="outer", suffixes=("", "_other"))
+if not all_gmp.empty:
+    if "IPO" not in all_gmp:
+        all_gmp["IPO"] = all_gmp.get("IPO_other", "")
+    elif "IPO_other" in all_gmp:
+        all_gmp["IPO"] = all_gmp["IPO"].fillna(all_gmp["IPO_other"])
+    all_gmp = all_gmp.drop(columns=["_key"], errors="ignore")
+
+# Merge subscription data with GMP view.
+dashboard = all_gmp.copy()
+if not subscription.empty:
+    subscription = subscription.copy()
+    subscription["_key"] = subscription["IPO"].map(normalize_key)
+    if not dashboard.empty:
+        dashboard["_key"] = dashboard["IPO"].map(normalize_key)
+        dashboard = dashboard.merge(subscription.drop(columns=["IPO"]), on="_key", how="outer", suffixes=("", "_sub"))
+        dashboard.drop(columns=["_key"], inplace=True, errors="ignore")
     else:
-        q=st.text_input("Search IPO",placeholder="Enter company / IPO name")
-        view=merged[merged.IPO.astype(str).str.contains(q,case=False,na=False)] if q else merged
-        st.dataframe(view,use_container_width=True,hide_index=True)
-with t2:
-    st.subheader("Latest available Grey Market Premium")
-    if gmp.empty:
-        st.error("GMP data was not retrieved. No values have been fabricated.")
-        if gerr: st.caption(gerr)
+        dashboard = subscription.drop(columns=["_key"])
+
+gmp_count = 0
+if not all_gmp.empty:
+    for col in ["GMP IPOWatch (₹)", "GMP InvestorGain (₹)"]:
+        if col in all_gmp:
+            gmp_count += int(all_gmp[col].notna().sum())
+metrics = st.columns(4)
+for col, value, label in zip(metrics, [
+    len(dashboard),
+    gmp_count,
+    len(subscription),
+    sum(not e for e in [e1, e2] if e is not None)
+], ["IPO records", "GMP source values", "Subscription records", "GMP feeds online"]):
+    col.markdown(f'<div class="metric"><div class="v">{value}</div><div class="l">{label}</div></div>', unsafe_allow_html=True)
+
+st.caption(f"Last fetch attempt: {fetched} · Data cache: 5 minutes")
+
+tab_all, tab_gmp, tab_sub, tab_health = st.tabs(["📡 All IPOs", "💹 GMP Radar", "📊 Subscription", "ℹ️ Data Health"])
+with tab_all:
+    if dashboard.empty:
+        st.warning("No IPO rows were parsed from the live sources. Open Data Health for source-level errors.")
     else:
-        st.dataframe(gmp.drop(columns=["Source URL"],errors="ignore"),use_container_width=True,hide_index=True)
-        st.caption("GMP is unofficial and can change rapidly. Source: IPOWatch. Verify independently.")
-with t3:
-    if subs.empty: st.warning("Subscription tables were not recognized from public sources.")
-    else: st.dataframe(subs,use_container_width=True,hide_index=True)
-with t4:
-    for label,err,df in [("IPOWatch GMP",gerr,gmp),("InvestorGain IPO",ierr,ig),("Chittorgarh IPO",cerr,ch)]:
-        if err: st.error(f"{label}: {err}")
-        else: st.success(f"{label}: parsed {len(df)} rows")
-    st.info("This starter version parses public webpages. HTML changes and rate limits can interrupt retrieval. Missing GMP means unavailable/unparsed, never zero.")
-    st.write("Next development: add additional verified GMP providers, cross-source comparison, GMP history and alerts.")
+        query = st.text_input("Search IPO", placeholder="Enter company / IPO name")
+        view = dashboard[dashboard["IPO"].astype(str).str.contains(query, case=False, na=False)] if query else dashboard
+        st.dataframe(view.drop(columns=["GMP Link 1", "GMP Link 2", "Subscription Link"], errors="ignore"), use_container_width=True, hide_index=True)
+with tab_gmp:
+    st.subheader("Latest available GMP — two sources")
+    if all_gmp.empty:
+        st.error("No GMP feed was parsed in this run. No sample or invented GMP is shown.")
+    else:
+        display_cols = [c for c in all_gmp.columns if not c.startswith("_") and "Link" not in c]
+        st.dataframe(all_gmp[display_cols], use_container_width=True, hide_index=True)
+        st.caption("Compare both sources. If a source shows 0 or blank, open the source page to confirm whether it means no quote or a zero premium.")
+    st.markdown(f"[Open IPOWatch GMP]({SOURCES['IPOWatch GMP']}) · [Open InvestorGain GMP]({SOURCES['InvestorGain GMP']})")
+with tab_sub:
+    if subscription.empty:
+        st.warning("No subscription rows were parsed.")
+    else:
+        st.dataframe(subscription.drop(columns=["Subscription Link"], errors="ignore"), use_container_width=True, hide_index=True)
+    st.markdown(f"[Open InvestorGain Live Subscription]({SOURCES['InvestorGain Subscription']})")
+with tab_health:
+    for label, error, status, frame in [
+        ("IPOWatch GMP", e1, s1, g1),
+        ("InvestorGain GMP", e2, s2, g2),
+        ("InvestorGain Subscription", es, ss, subscription),
+    ]:
+        if error:
+            st.error(f"{label}: FAILED — {error}")
+        else:
+            st.success(f"{label}: OK · HTTP {status} · {len(frame)} rows parsed")
+    st.info("If a site changes its HTML, blocks automated access, or serves data through a script, the feed may fail. The dashboard must show the failure rather than invent values.")
 st.divider()
-st.caption("IPO RADAR INDIA · Informational dashboard only · GMP is unofficial.")
+st.caption("IPO RADAR INDIA · GMP is unofficial and not exchange-confirmed. For information only.")
