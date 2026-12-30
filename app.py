@@ -115,7 +115,7 @@ if not gmp.empty:
     is_open_by_date = date_open.notna() & (date_open <= TODAY) & (date_close.isna() | (date_close >= TODAY))
     is_upcoming_by_date = date_open.notna() & (date_open > TODAY) & (date_open <= TODAY + pd.Timedelta(days=UPCOMING_DAYS))
     is_open = gmp["_status_code"].eq("O") | is_open_by_date
-    is_upcoming = gmp["_status_code"].eq("U") | is_upcoming_by_date
+    is_upcoming = is_upcoming_by_date | (gmp["_status_code"].eq("U") & date_open.isna())
     # Never show closed/listed history; retain only open or near-term upcoming.
     gmp = gmp[(is_open | is_upcoming) & ~gmp["_status_code"].eq("C")].copy()
     gmp["IPO Stage"] = is_open.loc[gmp.index].map({True:"Open"}).fillna("Upcoming")
