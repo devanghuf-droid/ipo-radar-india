@@ -117,6 +117,58 @@ def parse_sub(rows):
 gmp=parse_gmp(gmp_rows)
 subs=parse_sub(sub_rows)
 
+# InvestorGain's current public IPO board no longer exposes a GMP column.
+ALT_GMP_URL = "https://ipogmps.in/ipo-gmp"
+ALT_GMP_STATUS = "Not checked"
+
+def normalize_ipo_name(value):
+    value = re.sub(r"\bIPO\b", "", clean(value), flags=re.I)
+    return re.sub(r"[^a-z0-9]", "", value.lower())
+
+def fetch_alternate_gmp():
+    global ALT_GMP_STATUS
+    try:
+        response = requests.get(ALT_GMP_URL, headers={"User-Agent":"Mozilla/5.0 Chrome/131 Safari/537.36"}, timeout=20)
+        response.raise_for_status()
+        tables = pd.read_html(response.text)
+        records = []
+        for table in tables:
+            cols = {str(c).strip().lower(): c for c in table.columns}
+            name_col = next((v for k,v in cols.items() if "ipo" in k or "company" in k or "name" in k), None)
+            gmp_col = next((v for k,v in cols.items() if "gmp" in k or "premium" in k), None)
+            if name_col is None or gmp_col is None: continue
+            for _, row in table.iterrows():
+                name, raw = clean(row.get(name_col,"")), clean(row.get(gmp_col,""))
+                value, pct, display = parse_gmp_value(raw)
+                if value is None:
+                    m = re.search(r"₹\s*(-?\d+(?:\.\d+)?)", raw)
+                    if m: value = float(m.group(1))
+                    p = re.search(r"([-+]?\d+(?:\.\d+)?)\s*%", raw)
+                    if p: pct = float(p.group(1))
+                if name: records.append({"key":normalize_ipo_name(name),"value":value,"percent":pct,"raw":raw or "Not quoted"})
+        ALT_GMP_STATUS = f"OK — {len(records)} rows from IPOgmps.in"
+        return records
+    except Exception as exc:
+        ALT_GMP_STATUS = f"FAILED — {type(exc).__name__}: {exc}"
+        return []
+
+alternate_gmp = fetch_alternate_gmp()
+if not gmp.empty and alternate_gmp:
+    alt_lookup = {x["key"]:x for x in alternate_gmp}
+    for idx, row in gmp.iterrows():
+        key = normalize_ipo_name(row["IPO"])
+        match = alt_lookup.get(key) or next((v for k,v in alt_lookup.items() if k and (k in key or key in k)), None)
+        if match and pd.isna(row["GMP (₹)"]):
+            gmp.at[idx,"GMP (₹)"] = match["value"]
+            gmp.at[idx,"GMP %"] = match["percent"]
+            gmp.at[idx,"GMP Raw"] = match["raw"]
+            gmp.at[idx,"GMP Source"] = "IPOgmps.in"
+        elif pd.isna(row["GMP (₹)"]):
+            gmp.at[idx,"GMP Source"] = "No alternate quote"
+    gmp["GMP Source"] = gmp["GMP Source"].fillna("InvestorGain")
+elif not gmp.empty:
+    gmp["GMP Source"] = "InvestorGain"
+
 # Keep only currently open IPOs and near-term upcoming issues.
 # InvestorGain status codes: O=open, U=upcoming, C=closed.
 TODAY = pd.Timestamp.now().normalize()
@@ -186,6 +238,8 @@ with tabs[5]:
         if err: st.error(f"{label}: FAILED — {err}")
         else: st.success(f"{label}: API OK — {data[label+'_COUNT']} raw rows received")
     st.info(f"Filtered to open IPOs and upcoming IPOs opening within {UPCOMING_DAYS} days. Closed/listed historical IPOs are excluded.")
+    st.write("Alternate GMP source:", ALT_GMP_STATUS)
+    st.caption("InvestorGain's current IPO board does not expose GMP; alternate quotes are shown with their source label where available.")
     if gmp_rows:
         st.caption("GMP API field diagnostics (first 5 rows)")
         st.write("Available fields:", list(gmp_rows[0].keys()))
