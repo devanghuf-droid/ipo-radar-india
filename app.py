@@ -119,17 +119,19 @@ subs=parse_sub(sub_rows)
 
 # InvestorGain's live IPO feed does not reliably provide GMP.
 # Fetch GMP independently from IPO Saathi's server-rendered live table.
-ALT_GMP_URL = "https://iposaathi.com/gmp/"
+ALT_GMP_URL = "https://iposaathi.com/live-ipo/"
 ALT_GMP_STATUS = "Not checked"
 ALT_GMP_COUNT = 0
+ALT_GMP_TABLES = 0
+ALT_GMP_HEADERS = []
 
 def normalize_ipo_name(value):
-    value = re.sub(r"\bIPO\b", "", clean(value), flags=re.I)
-    value = re.sub(r"\b(limited|ltd)\b", "", value, flags=re.I)
+    value = re.sub(r"\\bIPO\\b", "", clean(value), flags=re.I)
+    value = re.sub(r"\\b(limited|ltd)\\b", "", value, flags=re.I)
     return re.sub(r"[^a-z0-9]", "", value.lower())
 
 def fetch_alternate_gmp():
-    global ALT_GMP_STATUS, ALT_GMP_COUNT
+    global ALT_GMP_STATUS, ALT_GMP_COUNT, ALT_GMP_TABLES, ALT_GMP_HEADERS
     try:
         response = requests.get(
             ALT_GMP_URL,
@@ -139,56 +141,68 @@ def fetch_alternate_gmp():
         )
         response.raise_for_status()
         tables = pd.read_html(response.text)
+        ALT_GMP_TABLES = len(tables)
         records = []
         for table in tables:
             if isinstance(table.columns, pd.MultiIndex):
                 table.columns = [" ".join(str(x) for x in col if str(x) != "nan").strip() for col in table.columns]
-            cols = {str(c).strip().lower(): c for c in table.columns}
-            name_col = next((v for k,v in cols.items() if k in {"ipo","company","name"} or "ipo name" in k), None)
-            gmp_col = next((v for k,v in cols.items() if "gmp" in k or "premium" in k), None)
+            ALT_GMP_HEADERS.extend([str(c) for c in table.columns])
+            def col_for(predicate):
+                return next((c for c in table.columns if predicate(re.sub(r"\\s+", " ", str(c)).strip().lower())), None)
+            name_col = col_for(lambda x: x in {"ipo", "company", "name"} or "ipo name" in x)
+            gmp_col = col_for(lambda x: "gmp" in x or "premium" in x)
+            board_col = col_for(lambda x: "board" in x or "category" in x)
             if name_col is None or gmp_col is None:
                 continue
             for _, row in table.iterrows():
-                name, raw = clean(row.get(name_col,"")), clean(row.get(gmp_col,""))
+                name = clean(row.get(name_col, ""))
+                raw = clean(row.get(gmp_col, ""))
                 if not name:
                     continue
                 value, pct, display = parse_gmp_value(raw)
-                if value is None:
-                    m = re.search(r"₹\s*(-?\d+(?:\.\d+)?)", raw)
-                    if m: value = float(m.group(1))
-                    p = re.search(r"([-+]?\d+(?:\.\d+)?)\s*%", raw)
-                    if p: pct = float(p.group(1))
-                    if raw.strip() in {"0", "₹0", "+₹0"}: value = 0.0
-                records.append({"key":normalize_ipo_name(name),"name":name,"value":value,
-                                "percent":pct,"raw":raw or "Not quoted","source":"IPO Saathi"})
+                # Preserve a genuine zero quote; never turn missing text into zero.
+                if value is None and re.fullmatch(r"\\s*[+]?₹?\\s*0(?:\\.0+)?\\s*", raw):
+                    value = 0.0
+                records.append({
+                    "key": normalize_ipo_name(name), "name": name, "value": value,
+                    "percent": pct, "raw": raw or "Not quoted",
+                    "board": clean(row.get(board_col, "")) if board_col is not None else "",
+                    "source": "IPO Saathi", "source_updated": datetime.now().astimezone().strftime("%d %b %Y %I:%M %p %Z")
+                })
+        # Keep the latest row for each exact normalized IPO name.
         by_key = {}
         for item in records:
-            if item["key"] and item["value"] is not None:
+            if item["key"]:
                 by_key[item["key"]] = item
         ALT_GMP_COUNT = len(records)
-        ALT_GMP_STATUS = f"OK — {len(records)} table rows; {len(by_key)} quoted IPOs from IPO Saathi"
+        quoted = sum(x["value"] is not None for x in by_key.values())
+        ALT_GMP_STATUS = f"OK — {ALT_GMP_TABLES} HTML tables; {len(by_key)} IPO rows; {quoted} quoted GMP values"
         return list(by_key.values())
     except Exception as exc:
         ALT_GMP_STATUS = f"FAILED — {type(exc).__name__}: {exc}"
         ALT_GMP_COUNT = 0
+        ALT_GMP_TABLES = 0
         return []
 
 alternate_gmp = fetch_alternate_gmp()
+alt_lookup = {x["key"]: x for x in alternate_gmp if x["key"]}
 if not gmp.empty:
-    alt_lookup = {x["key"]:x for x in alternate_gmp}
-    gmp["GMP Source"] = "Not matched"
+    gmp["GMP Source"] = "Not quoted"
     for idx, row in gmp.iterrows():
         key = normalize_ipo_name(row["IPO"])
-        match = alt_lookup.get(key) or next((v for k,v in alt_lookup.items() if k and (k in key or key in k)), None)
-        if match and pd.isna(row["GMP (₹)"]):
+        match = alt_lookup.get(key)
+        if match and pd.isna(row["GMP (₹)"]) and match["value"] is not None:
             gmp.at[idx,"GMP (₹)"] = match["value"]
             gmp.at[idx,"GMP %"] = match["percent"]
             gmp.at[idx,"GMP Raw"] = match["raw"]
             gmp.at[idx,"GMP Source"] = match["source"]
         elif pd.notna(row["GMP (₹)"]):
             gmp.at[idx,"GMP Source"] = "InvestorGain"
-        elif not match:
-            gmp.at[idx,"GMP Source"] = "No quote found"
+        elif match:
+            gmp.at[idx,"GMP Raw"] = match["raw"]
+            gmp.at[idx,"GMP Source"] = "IPO Saathi — no quote"
+        else:
+            gmp.at[idx,"GMP Source"] = "No exact source match"
 
 # Keep only currently open IPOs and near-term upcoming issues.
 # InvestorGain status codes: O=open, U=upcoming, C=closed.
@@ -261,6 +275,9 @@ with tabs[5]:
     st.info(f"Filtered to open IPOs and upcoming IPOs opening within {UPCOMING_DAYS} days. Closed/listed historical IPOs are excluded.")
     st.write("Alternate GMP source:", ALT_GMP_STATUS)
     st.write("Alternate source URL:", ALT_GMP_URL)
+    st.write("Alternate HTML tables detected:", ALT_GMP_TABLES)
+    st.write("Alternate source rows parsed:", ALT_GMP_COUNT)
+    st.write("Alternate table headers:", ALT_GMP_HEADERS[:20])
     st.write("Matched alternate GMP quotes:", int(gmp["GMP Source"].eq("IPO Saathi").sum()) if not gmp.empty else 0)
     st.caption("InvestorGain's current IPO board does not expose GMP; alternate quotes are shown with their source label where available.")
     if gmp_rows:
