@@ -8,6 +8,9 @@ st.set_page_config(page_title="IPO RADAR INDIA", page_icon="📡", layout="wide"
 st.title("📡 IPO RADAR INDIA")
 st.caption("Live IPO • Subscription • GMP tracker | Refresh every 5 minutes")
 
+GMP_REF = "https://www.investorgain.com/report/live-ipo-gmp/331/ipo/"
+SUB_REF = "https://www.investorgain.com/report/ipo-subscription-live/333/all/"
+
 def clean(v):
     from html import unescape
     return re.sub(r"<[^>]+>", " ", unescape(str(v or ""))).replace("\\xa0"," ").strip()
@@ -31,9 +34,7 @@ def get_report(report_id, referer):
 @st.cache_data(ttl=300,show_spinner=False)
 def load():
     output={}
-    gmp_ref="https://www.investorgain.com/report/live-ipo-gmp/331/ipo/"
-    sub_ref="https://www.investorgain.com/report/ipo-subscription-live/333/all/"
-    for key,rid,ref in [("GMP",331,gmp_ref),("SUBSCRIPTION",333,sub_ref)]:
+    for key,rid,ref in [("GMP",331,GMP_REF),("SUBSCRIPTION",333,SUB_REF)]:
         try:
             rows,payload=get_report(rid,ref)
             output[key]=rows
@@ -109,11 +110,11 @@ with tabs[1]:
     st.subheader("Live Grey Market Premium")
     if gmp.empty: st.warning("No GMP rows returned. This is not the same as GMP = ₹0.")
     else: st.dataframe(gmp,use_container_width=True,hide_index=True)
-    st.markdown(f"[Open InvestorGain GMP source]({gmp_ref})")
+    st.markdown(f"[Open InvestorGain GMP source]({GMP_REF})")
 with tabs[2]:
     if subs.empty: st.warning("No subscription rows returned.")
     else: st.dataframe(subs,use_container_width=True,hide_index=True)
-    st.markdown(f"[Open InvestorGain subscription source]({sub_ref})")
+    st.markdown(f"[Open InvestorGain subscription source]({SUB_REF})")
 with tabs[3]:
     for label in ["GMP","SUBSCRIPTION"]:
         err=data[label+"_ERROR"]
