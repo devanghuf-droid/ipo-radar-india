@@ -13,7 +13,7 @@ SUB_REF = "https://www.investorgain.com/report/ipo-subscription-live/333/all/"
 
 def clean(v):
     from html import unescape
-    return re.sub(r"<[^>]+>", " ", unescape(str(v or ""))).replace("\\xa0"," ").strip()
+    return re.sub(r"<[^>]+>", " ", unescape(str(v or ""))).replace("\xa0"," ").strip()
 
 def num(v):
     s=clean(v).replace(",","").replace("₹","").replace("%","").strip()
@@ -23,21 +23,21 @@ def num(v):
 def parse_gmp_value(value):
     # InvestorGain sends GMP as HTML, e.g. &#8377;<b>45</b> (12%).
     from html import unescape
-    raw = unescape(str(value or "")).replace("\\xa0", " ")
+    raw = unescape(str(value or "")).replace("\xa0", " ")
     text = clean(raw)
     if not text or text.strip() in {"-", "--", "N/A", "None"}:
         return None, None, "Not quoted"
-    match = re.search(r"₹\\s*<b[^>]*>(.*?)</b>\\s*\\(([^)]*)\\)", raw, re.I)
+    match = re.search(r"₹\s*<b[^>]*>(.*?)</b>\s*\(([^)]*)\)", raw, re.I)
     if match:
         value_num = num(match.group(1))
         pct_num = num(match.group(2))
         return value_num, pct_num, text
     # Fallback for plain text / changed HTML markup.
-    match = re.search(r"₹\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\(([-+]?\\d+(?:\\.\\d+)?)\\s*%\\)", text, re.I)
+    match = re.search(r"₹\s*(-?\d+(?:\.\d+)?)\s*\(([-+]?\d+(?:\.\d+)?)\s*%\)", text, re.I)
     if match:
         return float(match.group(1)), float(match.group(2)), text
     # Some source responses provide only the premium number without percent.
-    match = re.search(r"₹\\s*(-?\\d+(?:\\.\\d+)?)", text)
+    match = re.search(r"₹\s*(-?\d+(?:\.\d+)?)", text)
     if match:
         return float(match.group(1)), None, text
     return None, None, text or "Not quoted"
