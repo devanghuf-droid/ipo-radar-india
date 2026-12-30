@@ -20,6 +20,28 @@ def num(v):
     m=re.search(r"-?\d+(?:\.\d+)?",s)
     return float(m.group()) if m else None
 
+def parse_gmp_value(value):
+    # InvestorGain sends GMP as HTML, e.g. &#8377;<b>45</b> (12%).
+    from html import unescape
+    raw = unescape(str(value or "")).replace("\\xa0", " ")
+    text = clean(raw)
+    if not text or text.strip() in {"-", "--", "N/A", "None"}:
+        return None, None, "Not quoted"
+    match = re.search(r"₹\\s*<b[^>]*>(.*?)</b>\\s*\\(([^)]*)\\)", raw, re.I)
+    if match:
+        value_num = num(match.group(1))
+        pct_num = num(match.group(2))
+        return value_num, pct_num, text
+    # Fallback for plain text / changed HTML markup.
+    match = re.search(r"₹\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\(([-+]?\\d+(?:\\.\\d+)?)\\s*%\\)", text, re.I)
+    if match:
+        return float(match.group(1)), float(match.group(2)), text
+    # Some source responses provide only the premium number without percent.
+    match = re.search(r"₹\\s*(-?\\d+(?:\\.\\d+)?)", text)
+    if match:
+        return float(match.group(1)), None, text
+    return None, None, text or "Not quoted"
+
 def get_report(report_id, referer):
     now=datetime.now()
     fy=f"{now.year}-{str(now.year+1)[-2:]}" if now.month>=4 else f"{now.year-1}-{str(now.year)[-2:]}"
@@ -164,4 +186,14 @@ with tabs[5]:
         if err: st.error(f"{label}: FAILED — {err}")
         else: st.success(f"{label}: API OK — {data[label+'_COUNT']} raw rows received")
     st.info(f"Filtered to open IPOs and upcoming IPOs opening within {UPCOMING_DAYS} days. Closed/listed historical IPOs are excluded.")
+    if gmp_rows:
+        st.caption("GMP API field diagnostics (first 5 rows)")
+        st.write("Available fields:", list(gmp_rows[0].keys()))
+        st.dataframe(pd.DataFrame([{
+            "IPO raw": clean(row.get("Name","")),
+            "GMP raw field": str(row.get("GMP", row.get("~GMP", row.get("GMP (₹)", "FIELD MISSING")))),
+            "Parsed GMP": parse_gmp_value(row.get("GMP", row.get("~GMP", row.get("GMP (₹)", ""))))[0]
+        } for row in gmp_rows[:5]]), use_container_width=True, hide_index=True)
+    else:
+        st.warning("The GMP API returned zero rows. Check the API error above.")
 st.caption("IPO RADAR INDIA • GMP is unofficial, unregulated and not an exchange-confirmed price.")
